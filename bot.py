@@ -303,7 +303,7 @@ async def on_message(message: discord.Message):
         f"{PREFIX}a": (0, "all_screens.png"),
     }
     window_cmd = f"{PREFIX}r"
-    others = {"-rb", "-testc", "-testdc", "-cmds", "-status", window_cmd}
+    others = {"-rb", "-testc", "-testdc", "-cmds", "-status", "-shutdown", "-cancelshutdown", window_cmd}
     if cmd not in screens and cmd not in others:
         return
 
@@ -320,8 +320,29 @@ async def on_message(message: discord.Message):
             "`-rb` - check if Roblox is running\n"
             "`-testc` - test the Roblox crashed alert\n"
             "`-testdc` - test the Roblox disconnected alert\n"
+            "`-shutdown` - schedule PC shutdown in 30 seconds\n"
+            "`-cancelshutdown` - cancel a scheduled PC shutdown\n"
             "`-cmds` - show this list"
         )
+        return
+
+    if cmd == "-shutdown":
+        result = os.system("shutdown /s /t 30")
+        if result == 0:
+            await message.channel.send(
+                f"Shutdown scheduled for {PC_LABEL} in 30 seconds. "
+                "Use `-cancelshutdown` to cancel it."
+            )
+        else:
+            await message.channel.send("Could not schedule the shutdown.")
+        return
+
+    if cmd == "-cancelshutdown":
+        result = os.system("shutdown /a")
+        if result == 0:
+            await message.channel.send(f"Scheduled shutdown cancelled on {PC_LABEL}.")
+        else:
+            await message.channel.send("Could not cancel a shutdown (there may not be one scheduled).")
         return
 
     if cmd == "-status":
