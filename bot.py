@@ -3,6 +3,7 @@ import ctypes
 import glob
 import io
 import os
+import re
 import time
 from pathlib import Path
 
@@ -197,6 +198,156 @@ def build_status() -> str:
     )
 
 
+# ---------------- Steam download progress ----------------
+
+# Steam's StateFlags bits, checked in this order to pick one status word
+STEAM_STATUS_FLAGS = [
+    (512, "Paused"),
+    (131072, "Validating"),
+    (524288, "Preallocating"),
+    (1048576, "Downloading"),
+    (2097152, "Staging"),
+    (4194304, "Committing"),
+    (256, "Updating"),
+    (1024, "Starting"),
+    (2, "Queued"),
+]
+STEAM_ACTIVE_MASK = 2 | 256 | 512 | 1024 | 131072 | 524288 | 1048576 | 2097152 | 4194304
+steam_last_reading = {}  # appid -> (timestamp, bytes_downloaded), used for speed/ETA
+
+
+def find_steam_path():
+    try:
+        import winreg
+        for hive, sub, name in (
+            (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+        ):
+            try:
+                with winreg.OpenKey(hive, sub) as key:
+                    p = Path(winreg.QueryValueEx(key, name)[0])
+                    if p.is_dir():
+                        return p
+            except OSError:
+                pass
+    except ImportError:
+        pass
+    for p in (Path(r"C:\Program Files (x86)\Steam"), Path(r"C:\Program Files\Steam")):
+        if p.is_dir():
+            return p
+    return None
+
+
+def steam_libraries(steam: Path):
+    libs = [steam / "steamapps"]
+    vdf = steam / "steamapps" / "libraryfolders.vdf"
+    if vdf.is_file():
+        text = vdf.read_text(encoding="utf-8", errors="ignore")
+        for m in re.finditer(r'"path"\s+"([^"]+)"', text):
+            p = Path(m.group(1).replace("\\\\", "\\")) / "steamapps"
+            if p.is_dir() and p not in libs:
+                libs.append(p)
+    return libs
+
+
+def read_acf(path: Path) -> dict:
+    text = path.read_text(encoding="utf-8", errors="ignore")
+    data = {}
+    for k, v in re.findall(r'"(\w+)"\s+"([^"]*)"', text):
+        data.setdefault(k.lower(), v)  # first (top-level) value wins
+    return data
+
+
+def fmt_bytes(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.2f} TB"
+
+
+def progress_bar(frac: float, width: int = 12) -> str:
+    frac = max(0.0, min(1.0, frac))
+    filled = round(frac * width)
+    return "█" * filled + "░" * (width - filled)
+
+
+def steam_downloads():
+    steam = find_steam_path()
+    if steam is None:
+        raise ValueError("Steam install not found.")
+    items = []
+    for lib in steam_libraries(steam):
+        for acf in lib.glob("appmanifest_*.acf"):
+            try:
+                d = read_acf(acf)
+            except OSError:
+                continue
+            num = lambda key: int(d.get(key, "0") or 0)
+            flags = num("stateflags")
+            to_dl, dl = num("bytestodownload"), num("bytesdownloaded")
+            to_stage, staged = num("bytestostage"), num("bytesstaged")
+            if not (flags & STEAM_ACTIVE_MASK) and not (to_dl and dl < to_dl):
+                continue
+            status = next((name for bit, name in STEAM_STATUS_FLAGS if flags & bit), "Pending")
+            items.append({
+                "appid": d.get("appid", acf.stem.split("_")[-1]),
+                "name": d.get("name", "Unknown game"),
+                "status": status,
+                "to_dl": to_dl, "dl": dl,
+                "to_stage": to_stage, "staged": staged,
+            })
+    return items
+
+
+def network_speed(sample: float = 1.0) -> float:
+    a = psutil.net_io_counters().bytes_recv
+    time.sleep(sample)
+    b = psutil.net_io_counters().bytes_recv
+    return (b - a) / sample
+
+
+def build_steam_status() -> str:
+    items = steam_downloads()
+    steam_on = any((p.info["name"] or "").lower() == "steam.exe" for p in psutil.process_iter(["name"]))
+    net = network_speed()
+    header = f"**Steam downloads ({PC_LABEL})**"
+    if not steam_on:
+        header += "\n⚠️ Steam is not running."
+    if not items:
+        return f"{header}\nNo Steam downloads right now."
+
+    now = time.time()
+    lines = [header]
+    for it in items:
+        lines.append(f"**{it['name']}** - {it['status']}")
+        if it["to_dl"]:
+            frac = it["dl"] / it["to_dl"]
+            lines.append(
+                f"`{progress_bar(frac)}` {frac * 100:.1f}% "
+                f"({fmt_bytes(it['dl'])} / {fmt_bytes(it['to_dl'])})"
+            )
+            # speed from the last time this command read the manifest
+            rate, prev = None, steam_last_reading.get(it["appid"])
+            if prev and 0 < now - prev[0] < 900 and it["dl"] > prev[1]:
+                rate = (it["dl"] - prev[1]) / (now - prev[0])
+            steam_last_reading[it["appid"]] = (now, it["dl"])
+            remaining = it["to_dl"] - it["dl"]
+            if remaining > 0 and it["status"] != "Paused":
+                if rate:
+                    lines.append(f"Avg speed: {fmt_bytes(rate)}/s | ETA: {fmt_duration(remaining / rate)}")
+                elif net > 50 * 1024:
+                    lines.append(f"ETA: ~{fmt_duration(remaining / net)} (from current network speed)")
+        else:
+            lines.append("Waiting for download size...")
+        if it["to_stage"] and it["staged"] < it["to_stage"]:
+            lines.append(f"Installing to disk: {it['staged'] / it['to_stage'] * 100:.1f}%")
+        lines.append("")
+    lines.append(f"Network right now: {fmt_bytes(net)}/s")
+    text = "\n".join(lines)
+    return text[:1990]
+
+
 def newest_log():
     files = glob.glob(os.path.join(LOG_DIR, "*.log"))
     return max(files, key=os.path.getmtime) if files else None
@@ -303,7 +454,7 @@ async def on_message(message: discord.Message):
         f"{PREFIX}a": (0, "all_screens.png"),
     }
     window_cmd = f"{PREFIX}r"
-    others = {"-rb", "-testc", "-testdc", "-cmds", "-status", "-shutdown", "-cancelshutdown", window_cmd}
+    others = {"-rb", "-testc", "-testdc", "-cmds", "-status", "-steam", "-shutdown", "-cancelshutdown", window_cmd}
     if cmd not in screens and cmd not in others:
         return
 
@@ -317,6 +468,7 @@ async def on_message(message: discord.Message):
             f"`{PREFIX}a` - screenshot of all screens\n"
             f"`{window_cmd}` - screenshot of just the Roblox window\n"
             "`-status` - Roblox uptime, last disconnect/crash, CPU and RAM\n"
+            "`-steam` - Steam download progress, speed and ETA\n"
             "`-rb` - check if Roblox is running\n"
             "`-testc` - test the Roblox crashed alert\n"
             "`-testdc` - test the Roblox disconnected alert\n"
@@ -351,6 +503,14 @@ async def on_message(message: discord.Message):
             await message.channel.send(text)
         except Exception as e:
             await message.channel.send(f"Status failed: {e}")
+        return
+
+    if cmd == "-steam":
+        try:
+            text = await asyncio.to_thread(build_steam_status)
+            await message.channel.send(text)
+        except Exception as e:
+            await message.channel.send(f"Steam check failed: {e}")
         return
 
     if cmd == "-rb":
