@@ -1,3 +1,12 @@
+# =====================================================================
+#  macrobot - Discord bot for watching Roblox / Steam on this PC
+#
+#  NOTE TO ANYONE EDITING THIS SCRIPT:
+#  Whenever you change ANYTHING in this file, bump SCRIPT_VERSION below
+#  by 0.1 (1.1 -> 1.2 -> 1.3 ...). The -ver command shows this number.
+# =====================================================================
+SCRIPT_VERSION = "1.1"
+
 import asyncio
 import ctypes
 import glob
@@ -82,6 +91,7 @@ PREFIX = "-ss"
 ROBLOX_WINDOW_TITLE = "Roblox"
 
 CHECK_INTERVAL = 5
+STEAM_PING_MIN_BYTES = 100 * 1024 * 1024  # don't ping for tiny updates under 100 MB
 ALERT_COOLDOWN = 30
 PROCESS_NAMES = {"robloxplayerbeta.exe", "windows10universal.exe"}
 LOG_DIR = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Roblox", "logs")
@@ -250,10 +260,18 @@ def fmt_bytes(n: float) -> str:
     return f"{n:.2f} TB"
 
 
-def progress_bar(frac: float, width: int = 12) -> str:
+BAR_PARTIALS = " ▏▎▍▌▋▊▉"
+
+
+def progress_bar(frac: float, width: int = 20) -> str:
+    """Smooth bar using 1/8th blocks, e.g. ██████████████▌     """
     frac = max(0.0, min(1.0, frac))
-    filled = round(frac * width)
-    return "█" * filled + "░" * (width - filled)
+    eighths = round(frac * width * 8)
+    full, part = divmod(eighths, 8)
+    bar = "█" * full
+    if full < width:
+        bar += BAR_PARTIALS[part] + " " * (width - full - 1)
+    return bar
 
 
 LOG_LINE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] (.*)$")
@@ -355,7 +373,17 @@ def parse_content_log(steam: Path):
     return apps, rate
 
 
-def build_steam_status() -> str:
+STEAM_COLORS = {
+    "Downloading": 0x57F287,  # green
+    "Paused": 0xFEE75C,       # yellow
+}
+STEAM_STATUS_ICONS = {
+    "Downloading": "⬇️", "Paused": "⏸️", "Verifying": "🔍", "Committing": "💾",
+    "Staging": "💾", "Preallocating": "📁", "Starting": "🚀",
+}
+
+
+def build_steam_embed() -> discord.Embed:
     steam = find_steam_path()
     if steam is None:
         raise ValueError("Steam install not found.")
@@ -363,21 +391,24 @@ def build_steam_status() -> str:
     names = steam_app_names(steam)
     steam_on = any((p.info["name"] or "").lower() == "steam.exe" for p in psutil.process_iter(["name"]))
 
-    header = f"**Steam downloads ({PC_LABEL})**"
+    embed = discord.Embed(title=f"🎮 Steam Downloads · {PC_LABEL}", color=0x66C0F4)
+    embed.set_footer(text=f"macrobot v{SCRIPT_VERSION} · ~ = estimated, Steam logs progress every ~5 min")
     if not steam_on:
-        header += "\n⚠️ Steam is not running."
+        embed.description = "⚠️ **Steam is not running.**"
+        embed.color = 0xED4245
     if not apps:
-        return f"{header}\nNothing is downloading right now."
+        embed.description = (embed.description + "\n" if embed.description else "") + "😴 Nothing is downloading right now."
+        return embed
 
     now = time.time()
     live_rate = None
     if rate and now - rate[0] < 150 and rate[1] > 0:
         live_rate = rate[1] / 8 * 1024 * 1024  # Mbps -> bytes/s
 
-    lines = [header]
-    for appid, it in apps.items():
+    for appid, it in list(apps.items())[:20]:
         name = names.get(appid, f"App {appid}")
         active = it["status"] != "Paused" and steam_on
+        status = it["status"] if steam_on else "Paused"
         # average speed over the last stats window (more stable than the per-minute rate)
         avg = it["last_chunk"] / it["last_chunk_secs"] if it["last_chunk_secs"] > 0 else None
         done = it["done"]
@@ -389,22 +420,26 @@ def build_steam_status() -> str:
                 done = min(it["total"], done + extra)
                 estimated = True
         frac = done / it["total"] if it["total"] else 0
-        lines.append(f"**{name}** - {it['status']}")
-        lines.append(
-            f"`{progress_bar(frac)}` {'~' if estimated else ''}{frac * 100:.1f}% "
-            f"({fmt_bytes(done)} / {fmt_bytes(it['total'])})"
-        )
+        pct = f"{'~' if estimated else ''}{frac * 100:.1f}%"
+
+        value = [f"```\n{progress_bar(frac)} {pct}\n```"]
+        value.append(f"📦 **{fmt_bytes(done)}** / {fmt_bytes(it['total'])}")
         if active:
-            parts = []
+            stats = []
             if live_rate:
-                parts.append(f"Speed: {fmt_bytes(live_rate)}/s ({rate[1]:.0f} Mbps)")
+                stats.append(f"⚡ {fmt_bytes(live_rate)}/s")
             eta_rate = avg or live_rate
             if eta_rate and it["total"] > done:
-                parts.append(f"ETA: ~{fmt_duration((it['total'] - done) / eta_rate)}")
-            parts.append(f"running {fmt_duration(now - it['started'])}")
-            lines.append(" | ".join(parts))
-        lines.append("")
-    return "\n".join(lines).strip()[:1990]
+                stats.append(f"⏳ {fmt_duration((it['total'] - done) / eta_rate)} left")
+            stats.append(f"🕒 {fmt_duration(now - it['started'])} so far")
+            value.append(" · ".join(stats))
+        icon = STEAM_STATUS_ICONS.get(status, "⬇️")
+        embed.add_field(name=f"{icon} {name} — {status}", value="\n".join(value), inline=False)
+        if len(apps) == 1:
+            embed.color = STEAM_COLORS.get(status, embed.color) if steam_on else embed.color
+
+    embed.add_field(name="\u200b", value="🔔 I'll ping you when a download finishes.", inline=False)
+    return embed
 
 
 def newest_log():
@@ -423,7 +458,7 @@ def read_new_lines(path: str, pos: int):
     return data.splitlines(), pos
 
 
-async def ping_owner(text: str, channel=None, screenshot: bool = True):
+async def ping_owner(text: str, channel=None, screenshot: bool = True, embed=None):
     content = f"<@{OWNER_ID}> {text}"
     try:
         if channel is None:
@@ -442,9 +477,76 @@ async def ping_owner(text: str, channel=None, screenshot: bool = True):
             except Exception as e:
                 print(f"Alert screenshot failed: {e}")
 
-        await channel.send(content, file=file)
+        await channel.send(content, file=file, embed=embed)
     except Exception as e:
         print(f"Could not send alert: {e}")
+
+
+def steam_done_embed(name: str, size: int, took) -> discord.Embed:
+    embed = discord.Embed(
+        title="✅ Steam download finished!",
+        description=f"**{name}** is ready to play on {PC_LABEL}.",
+        color=0x57F287,
+    )
+    embed.add_field(name="📦 Size", value=fmt_bytes(size) if size else "?", inline=True)
+    if took:
+        embed.add_field(name="🕒 Took", value=fmt_duration(took), inline=True)
+    embed.add_field(name="📅 Finished", value=now_str(), inline=True)
+    embed.set_footer(text=f"macrobot v{SCRIPT_VERSION}")
+    return embed
+
+
+async def steam_watcher():
+    """Tails Steam's content_log.txt and pings when a game download finishes."""
+    await client.wait_until_ready()
+    steam = await asyncio.to_thread(find_steam_path)
+    if steam is None:
+        print("Steam not found - Steam download alerts are off.")
+        return
+    log_path = str(steam / "logs" / "content_log.txt")
+
+    # seed with downloads that were already running when the bot started
+    tracked = {}  # appid -> {"total": bytes, "started": ts, "game": bool}
+    try:
+        active, _ = await asyncio.to_thread(parse_content_log, steam)
+        for appid, it in active.items():
+            tracked[appid] = {"total": it["total"], "started": it["started"], "game": True}
+    except Exception as e:
+        print(f"Steam watcher seed error: {e}")
+    pos = os.path.getsize(log_path) if os.path.isfile(log_path) else 0
+    print("Steam watcher running")
+
+    while not client.is_closed():
+        try:
+            if os.path.isfile(log_path):
+                lines, pos = await asyncio.to_thread(read_new_lines, log_path, pos)
+                for raw in lines:
+                    m = LOG_LINE.match(raw)
+                    if not m:
+                        continue
+                    line = m.group(2).rstrip()
+                    if (s := RE_STARTED.search(line)):
+                        tracked[s.group(1)] = {"total": int(s.group(3)), "started": time.time(), "game": False}
+                    elif (s := RE_CHANGED.search(line)):
+                        if s.group(1) in tracked:
+                            tracked[s.group(1)]["game"] = True
+                    elif (s := RE_WORKSHOP.search(line)):
+                        tracked.pop(s.group(1), None)
+                    elif (s := re.search(r"AppID (\d+) finished update", line)):
+                        info = tracked.pop(s.group(1), None)
+                        if info and info["game"] and info["total"] >= STEAM_PING_MIN_BYTES:
+                            names = await asyncio.to_thread(steam_app_names, steam)
+                            name = names.get(s.group(1), f"App {s.group(1)}")
+                            took = time.time() - info["started"] if info["started"] else None
+                            await ping_owner(
+                                f"Steam download finished: **{name}**",
+                                screenshot=False,
+                                embed=steam_done_embed(name, info["total"], took),
+                            )
+        except Exception as e:
+            print(f"Steam watcher error: {e}")
+
+        await asyncio.sleep(CHECK_INTERVAL)
 
 
 async def roblox_watcher():
@@ -495,6 +597,7 @@ async def on_ready():
     if not watcher_started:
         watcher_started = True
         client.loop.create_task(roblox_watcher())
+        client.loop.create_task(steam_watcher())
         print("Roblox watcher running")
 
 
@@ -513,27 +616,55 @@ async def on_message(message: discord.Message):
         f"{PREFIX}a": (0, "all_screens.png"),
     }
     window_cmd = f"{PREFIX}r"
-    others = {"-rb", "-testc", "-testdc", "-cmds", "-status", "-steam", "-shutdown", "-cancelshutdown", window_cmd}
+    others = {
+        "-rb", "-testc", "-testdc", "-cmds", "-status", "-steam", "-testsd",
+        "-ver", "-shutdown", "-cancelshutdown", window_cmd,
+    }
     if cmd not in screens and cmd not in others:
         return
 
     last_channel = message.channel
 
     if cmd == "-cmds":
-        await message.channel.send(
-            f"**Commands ({PC_LABEL})**\n"
-            f"`{PREFIX}1` - screenshot of screen 1\n"
-            f"`{PREFIX}2` - screenshot of screen 2\n"
-            f"`{PREFIX}a` - screenshot of all screens\n"
-            f"`{window_cmd}` - screenshot of just the Roblox window\n"
-            "`-status` - Roblox uptime, last disconnect/crash, CPU and RAM\n"
-            "`-steam` - Steam download progress, speed and ETA\n"
-            "`-rb` - check if Roblox is running\n"
-            "`-testc` - test the Roblox crashed alert\n"
-            "`-testdc` - test the Roblox disconnected alert\n"
-            "`-shutdown` - schedule PC shutdown in 30 seconds\n"
-            "`-cancelshutdown` - cancel a scheduled PC shutdown\n"
-            "`-cmds` - show this list"
+        embed = discord.Embed(title=f"📜 Commands · {PC_LABEL}", color=0x5865F2)
+        embed.add_field(name="🟥 Roblox", value=(
+            "`-status` - uptime, last disconnect/crash, CPU & RAM\n"
+            "`-rb` - is Roblox running?\n"
+            f"`{window_cmd}` - screenshot of the Roblox window\n"
+            "`-testc` - test the crash alert\n"
+            "`-testdc` - test the disconnect alert"
+        ), inline=False)
+        embed.add_field(name="🎮 Steam", value=(
+            "`-steam` - download progress, speed & ETA\n"
+            "`-testsd` - test the download finished alert"
+        ), inline=False)
+        embed.add_field(name="📸 Screenshots", value=(
+            f"`{PREFIX}1` - screen 1\n"
+            f"`{PREFIX}2` - screen 2\n"
+            f"`{PREFIX}a` - all screens"
+        ), inline=False)
+        embed.add_field(name="🖥️ PC", value=(
+            "`-shutdown` - shut down the PC in 30 seconds\n"
+            "`-cancelshutdown` - cancel a scheduled shutdown"
+        ), inline=False)
+        embed.add_field(name="🤖 Bot", value=(
+            "`-ver` - script version\n"
+            "`-cmds` - this list"
+        ), inline=False)
+        embed.set_footer(text=f"macrobot v{SCRIPT_VERSION}")
+        await message.channel.send(embed=embed)
+        return
+
+    if cmd == "-ver":
+        await message.channel.send(f"🤖 **macrobot v{SCRIPT_VERSION}** running on {PC_LABEL}")
+        return
+
+    if cmd == "-testsd":
+        await ping_owner(
+            "Steam download finished: **Test Game** (test)",
+            message.channel,
+            screenshot=False,
+            embed=steam_done_embed("Test Game", 12 * 1024 ** 3, 1834),
         )
         return
 
@@ -566,8 +697,8 @@ async def on_message(message: discord.Message):
 
     if cmd == "-steam":
         try:
-            text = await asyncio.to_thread(build_steam_status)
-            await message.channel.send(text)
+            embed = await asyncio.to_thread(build_steam_embed)
+            await message.channel.send(embed=embed)
         except Exception as e:
             await message.channel.send(f"Steam check failed: {e}")
         return
