@@ -200,22 +200,6 @@ def build_status() -> str:
 
 # ---------------- Steam download progress ----------------
 
-# Steam's StateFlags bits, checked in this order to pick one status word
-STEAM_STATUS_FLAGS = [
-    (512, "Paused"),
-    (131072, "Validating"),
-    (524288, "Preallocating"),
-    (1048576, "Downloading"),
-    (2097152, "Staging"),
-    (4194304, "Committing"),
-    (256, "Updating"),
-    (1024, "Starting"),
-    (2, "Queued"),
-]
-STEAM_ACTIVE_MASK = 2 | 256 | 512 | 1024 | 131072 | 524288 | 1048576 | 2097152 | 4194304
-steam_last_reading = {}  # appid -> (timestamp, bytes_downloaded), used for speed/ETA
-
-
 def find_steam_path():
     try:
         import winreg
@@ -272,80 +256,155 @@ def progress_bar(frac: float, width: int = 12) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
-def steam_downloads():
-    steam = find_steam_path()
-    if steam is None:
-        raise ValueError("Steam install not found.")
-    items = []
+LOG_LINE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] (.*)$")
+RE_STARTED = re.compile(r"AppID (\d+) update started : download (\d+)/(\d+)")
+RE_CHANGED = re.compile(r"AppID (\d+) App update changed : (.*)$")
+RE_WORKSHOP = re.compile(r"AppID (\d+) Workshop update changed")
+RE_FINISHED = re.compile(
+    r"AppID (\d+) (finished update|finished uninstall|state changed : Uninstalled"
+    r"|state changed : Fully Installed,$|scheduler finished : removed from schedule \(result No Error)"
+)
+RE_CANCELED = re.compile(r"AppID (\d+) update canceled.*?download (\d+)/(\d+)")
+RE_STATS = re.compile(r"stats: \(Invalid, 0\) : (\d+) Bytes")
+RE_RATE = re.compile(r"Current download rate: ([\d.]+) Mbps")
+
+
+def steam_app_names(steam: Path) -> dict:
+    names = {}
     for lib in steam_libraries(steam):
         for acf in lib.glob("appmanifest_*.acf"):
             try:
                 d = read_acf(acf)
             except OSError:
                 continue
-            num = lambda key: int(d.get(key, "0") or 0)
-            flags = num("stateflags")
-            to_dl, dl = num("bytestodownload"), num("bytesdownloaded")
-            to_stage, staged = num("bytestostage"), num("bytesstaged")
-            if not (flags & STEAM_ACTIVE_MASK) and not (to_dl and dl < to_dl):
+            name = d.get("name", "")
+            if name and not name.startswith("appid_"):
+                names[d.get("appid", "")] = name
+    return names
+
+
+def parse_content_log(steam: Path):
+    """Replay Steam's content log and return (active downloads, last rate line)."""
+    text = ""
+    for fname in ("content_log.previous.txt", "content_log.txt"):
+        p = steam / "logs" / fname
+        if p.is_file():
+            text += p.read_text(encoding="utf-8", errors="ignore") + "\n"
+
+    apps = {}          # appid -> info dict
+    current = None     # appid that is downloading right now
+    rate = None        # (timestamp, Mbps)
+    for raw in text.splitlines():
+        m = LOG_LINE.match(raw)
+        if not m:
+            continue
+        ts = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+        line = m.group(2)
+
+        if (s := RE_STARTED.search(line)):
+            appid = s.group(1)
+            apps[appid] = {
+                "done": int(s.group(2)), "total": int(s.group(3)),
+                "started": ts, "status": "Starting",
+                "last_stats": ts, "last_chunk": 0, "last_chunk_secs": 0,
+            }
+            current = appid
+        elif (s := RE_CANCELED.search(line)):
+            appid = s.group(1)
+            if appid in apps:
+                apps[appid]["done"] = int(s.group(2))
+                apps[appid]["status"] = "Paused"
+            if current == appid:
+                current = None
+        elif (s := RE_WORKSHOP.search(line)):
+            # workshop/mod updates aren't game downloads - ignore them
+            apps.pop(s.group(1), None)
+            if current == s.group(1):
+                current = None
+        elif (s := RE_FINISHED.search(line.rstrip())):
+            apps.pop(s.group(1), None)
+            if current == s.group(1):
+                current = None
+        elif (s := RE_CHANGED.search(line)):
+            appid, flags = s.group(1), s.group(2)
+            if appid not in apps:
                 continue
-            status = next((name for bit, name in STEAM_STATUS_FLAGS if flags & bit), "Pending")
-            items.append({
-                "appid": d.get("appid", acf.stem.split("_")[-1]),
-                "name": d.get("name", "Unknown game"),
-                "status": status,
-                "to_dl": to_dl, "dl": dl,
-                "to_stage": to_stage, "staged": staged,
-            })
-    return items
-
-
-def network_speed(sample: float = 1.0) -> float:
-    a = psutil.net_io_counters().bytes_recv
-    time.sleep(sample)
-    b = psutil.net_io_counters().bytes_recv
-    return (b - a) / sample
+            info = apps[appid]
+            if flags.strip() == "None":
+                info["status"] = "Paused"
+                if current == appid:
+                    current = None
+            elif "Suspended" in flags:
+                info["status"] = "Paused"
+            else:
+                current = appid
+                for word in ("Downloading", "Verifying", "Committing", "Staging", "Preallocating"):
+                    if word in flags:
+                        info["status"] = word
+                        break
+        elif (s := RE_STATS.search(line)):
+            if current in apps:
+                info = apps[current]
+                chunk = int(s.group(1))
+                info["done"] = min(info["done"] + chunk, info["total"])
+                info["last_chunk"] = chunk
+                info["last_chunk_secs"] = ts - info["last_stats"]
+                info["last_stats"] = ts
+        elif (s := RE_RATE.search(line)):
+            rate = (ts, float(s.group(1)))
+    return apps, rate
 
 
 def build_steam_status() -> str:
-    items = steam_downloads()
+    steam = find_steam_path()
+    if steam is None:
+        raise ValueError("Steam install not found.")
+    apps, rate = parse_content_log(steam)
+    names = steam_app_names(steam)
     steam_on = any((p.info["name"] or "").lower() == "steam.exe" for p in psutil.process_iter(["name"]))
-    net = network_speed()
+
     header = f"**Steam downloads ({PC_LABEL})**"
     if not steam_on:
         header += "\n⚠️ Steam is not running."
-    if not items:
-        return f"{header}\nNo Steam downloads right now."
+    if not apps:
+        return f"{header}\nNothing is downloading right now."
 
     now = time.time()
+    live_rate = None
+    if rate and now - rate[0] < 150 and rate[1] > 0:
+        live_rate = rate[1] / 8 * 1024 * 1024  # Mbps -> bytes/s
+
     lines = [header]
-    for it in items:
-        lines.append(f"**{it['name']}** - {it['status']}")
-        if it["to_dl"]:
-            frac = it["dl"] / it["to_dl"]
-            lines.append(
-                f"`{progress_bar(frac)}` {frac * 100:.1f}% "
-                f"({fmt_bytes(it['dl'])} / {fmt_bytes(it['to_dl'])})"
-            )
-            # speed from the last time this command read the manifest
-            rate, prev = None, steam_last_reading.get(it["appid"])
-            if prev and 0 < now - prev[0] < 900 and it["dl"] > prev[1]:
-                rate = (it["dl"] - prev[1]) / (now - prev[0])
-            steam_last_reading[it["appid"]] = (now, it["dl"])
-            remaining = it["to_dl"] - it["dl"]
-            if remaining > 0 and it["status"] != "Paused":
-                if rate:
-                    lines.append(f"Avg speed: {fmt_bytes(rate)}/s | ETA: {fmt_duration(remaining / rate)}")
-                elif net > 50 * 1024:
-                    lines.append(f"ETA: ~{fmt_duration(remaining / net)} (from current network speed)")
-        else:
-            lines.append("Waiting for download size...")
-        if it["to_stage"] and it["staged"] < it["to_stage"]:
-            lines.append(f"Installing to disk: {it['staged'] / it['to_stage'] * 100:.1f}%")
+    for appid, it in apps.items():
+        name = names.get(appid, f"App {appid}")
+        active = it["status"] != "Paused" and steam_on
+        # average speed over the last stats window (more stable than the per-minute rate)
+        avg = it["last_chunk"] / it["last_chunk_secs"] if it["last_chunk_secs"] > 0 else None
+        done = it["done"]
+        estimated = False
+        if active and avg:
+            # Steam logs bytes every ~5 min, so fill the gap since the last log entry
+            extra = avg * min(now - it["last_stats"], 400)
+            if extra > 0:
+                done = min(it["total"], done + extra)
+                estimated = True
+        frac = done / it["total"] if it["total"] else 0
+        lines.append(f"**{name}** - {it['status']}")
+        lines.append(
+            f"`{progress_bar(frac)}` {'~' if estimated else ''}{frac * 100:.1f}% "
+            f"({fmt_bytes(done)} / {fmt_bytes(it['total'])})"
+        )
+        if active:
+            parts = []
+            if live_rate:
+                parts.append(f"Speed: {fmt_bytes(live_rate)}/s ({rate[1]:.0f} Mbps)")
+            eta_rate = avg or live_rate
+            if eta_rate and it["total"] > done:
+                parts.append(f"ETA: ~{fmt_duration((it['total'] - done) / eta_rate)}")
+            parts.append(f"running {fmt_duration(now - it['started'])}")
+            lines.append(" | ".join(parts))
         lines.append("")
-    lines.append(f"Network right now: {fmt_bytes(net)}/s")
-    text = "\n".join(lines)
-    return text[:1990]
+    return "\n".join(lines).strip()[:1990]
 
 
 def newest_log():
